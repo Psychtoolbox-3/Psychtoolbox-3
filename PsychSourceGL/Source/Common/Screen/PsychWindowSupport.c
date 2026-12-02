@@ -3291,6 +3291,15 @@ void* PsychFlipperThreadMain(void* windowRecordToCast)
                                                                     &(flipRequest->beamPosAtFlip), &(flipRequest->miss_estimate),
                                                                     &(flipRequest->time_at_flipend), &(flipRequest->time_at_onset));
 
+                if (windowRecord->specialflags & kPsychIsEGLWindow) {
+                    // Copy our virtual backbuffer finalizedFBO[0] fbo to backup buffer finalizedFBO[2],
+                    // so the backbuffer can be restored from this backup during "idle swaps" below.
+                    // This because at least under EGL/Wayland, restoring from GL_FRONT buffer doesn't work:
+                    PsychPipelineExecuteHook(windowRecord, kPsychIdentityBlit, NULL, NULL, TRUE, FALSE,
+                                             &(windowRecord->fboTable[windowRecord->finalizedFBO[0]]), NULL,
+                                             &(windowRecord->fboTable[windowRecord->finalizedFBO[2]]), NULL);
+                }
+
                 // We glFinish() here, to make sure all rendering commands submitted
                 // by our OpenGL context are finished. This means the finalizedFBOs are
                 // "used up" for this redraw cycle and ready for refill by the masterthread:
@@ -3333,10 +3342,20 @@ void* PsychFlipperThreadMain(void* windowRecordToCast)
 
             // Time for a swap request?
             if (tnow >= lastvbl) {
-                // Copy current frontbuffer to backbuffer for an idle "no-op" swap:
-                glReadBuffer(GL_FRONT);
-                glRasterPos2i(0, (int) PsychGetHeightFromRect(windowRecord->rect));
-                glCopyPixels(0, 0, (int) PsychGetWidthFromRect(windowRecord->rect), (int) PsychGetHeightFromRect(windowRecord->rect), GL_COLOR);
+                // Need a different restore path for backbuffer under at least EGL/Wayland,
+                // as reading from GL_FRONT buffer is broken and reads "all black":
+                if (windowRecord->specialflags & kPsychIsEGLWindow) {
+                    // Copy our backup finalizedFBO[2] fbo to true backbuffer:
+                    PsychPipelineExecuteHook(windowRecord, kPsychIdentityBlit, NULL, NULL, TRUE, FALSE,
+                                             &(windowRecord->fboTable[windowRecord->finalizedFBO[2]]), NULL,
+                                             &(windowRecord->fboTable[0]), NULL);
+                }
+                else {
+                    // Copy current frontbuffer to backbuffer for an idle "no-op" swap:
+                    glReadBuffer(GL_FRONT);
+                    glRasterPos2i(0, (int) PsychGetHeightFromRect(windowRecord->rect));
+                    glCopyPixels(0, 0, (int) PsychGetWidthFromRect(windowRecord->rect), (int) PsychGetHeightFromRect(windowRecord->rect), GL_COLOR);
+                }
 
                 // Trigger a doublebuffer swap in sync with vblank:
                 PsychOSFlipWindowBuffers(windowRecord);
@@ -5361,7 +5380,7 @@ double PsychGetMonitorRefreshInterval(PsychWindowRecordType *windowRecord, int* 
         if (PsychPrefStateGet_Verbosity() > 4) {
             // Allocate a sample logbuffer for maxsecs duration at 1000 hz refresh:
             maxlogsamples =  (int) (ceil(*maxsecs) * 1000);
-            samples = calloc(sizeof(double), maxlogsamples);
+            samples = calloc(maxlogsamples, sizeof(double));
         }
 
         // Switch to RT scheduling for timing tests:
@@ -5828,13 +5847,10 @@ void PsychPreFlipOperations(PsychWindowRecordType *windowRecord, int clearmode)
     // We stop processing here if window is a texture, aka offscreen window...
     if (windowRecord->windowType==kPsychTexture) return;
 
-    #if PSYCH_SYSTEM == PSYCH_WINDOWS
-        // Enforce a one-shot GUI event queue dispatch via this dummy call to PsychGetMouseButtonState() to
-        // make MS-Windows GUI event processing happy. Not strictly related to preflip operations, but couldn't
-        // think of a better place to guarantee periodic execution of this function without screwing too much with
-        // timing:
-        PsychGetMouseButtonState(NULL);
-    #endif
+    // Enforce a one-shot GUI event queue processing. Not strictly related to preflip operations, but couldn't
+    // think of a better place to guarantee periodic execution of this function without screwing too much with
+    // timing:
+    PsychOSProcessEvents(NULL, 0);
 
     // Make sure we don't execute on an onscreen window with pending async flip, as this would interfere
     // by touching the system backbuffer -> Corruption of the flip-pending stimulus image by the new stimulus!
@@ -7318,6 +7334,7 @@ void PsychDetectAndAssignGfxCapabilities(PsychWindowRecordType *windowRecord)
     psych_bool llvmpipe = FALSE;
     psych_bool vc4 = FALSE;
     psych_bool apple = FALSE;
+    psych_bool qualcomm = FALSE;
     GLint maxtexsize=0, maxcolattachments=0, maxaluinst=0;
     GLboolean nativeStereo = FALSE;
     int mesaversion[3];
@@ -7386,6 +7403,10 @@ void PsychDetectAndAssignGfxCapabilities(PsychWindowRecordType *windowRecord)
 
     if (strstr((char*) glGetString(GL_VENDOR), "Apple") || strstr((char*) glGetString(GL_RENDERER), "Apple") || strstr((const char*) glGetString(GL_VERSION), "Metal")) {
         apple = TRUE; sprintf(windowRecord->gpuCoreId, "AGFX");
+    }
+
+    if (strstr((char*) glGetString(GL_VENDOR), "freedreno") || strstr((char*) glGetString(GL_RENDERER), "Turnip") || strstr((const char*) glGetString(GL_RENDERER), "TURNIP")) {
+        qualcomm = TRUE; sprintf(windowRecord->gpuCoreId, "Adreno");
     }
 
     // Is this a hybrid graphics dual-gpu laptop which uses DRI PRIME for muxless render offload?
@@ -7867,7 +7888,7 @@ void PsychDetectAndAssignGfxCapabilities(PsychWindowRecordType *windowRecord)
         }
 
         // FBO + float textures support on Intel gfx, Broadcom VideoCore 5/6, software renderers?
-        if ((vc4 || intel || llvmpipe || apple) && (windowRecord->gfxcaps & kPsychGfxCapFBO) && glewIsSupported("GL_ARB_texture_float")) {
+        if ((vc4 || intel || llvmpipe || apple || qualcomm) && (windowRecord->gfxcaps & kPsychGfxCapFBO) && glewIsSupported("GL_ARB_texture_float")) {
             // Intel GPUs with FBO and ARB_texture_float support: These are usually of the HD graphics series and
             // recent enough to support floating point textures and rendertargets with 16 bpc and 32 bpc float, including
             // texture filtering and frame buffer blending, and as a bonus FP32 shading. Iow. they support the whole
@@ -7888,6 +7909,7 @@ void PsychDetectAndAssignGfxCapabilities(PsychWindowRecordType *windowRecord)
             if (verbose && vc4) printf("Assuming VideoCore-6: Renderer supports full 16/32 bit floating point textures and frame buffers, but only 16 bit float filtering and blending, as well as some 32 bit float shading.\n");
 
             if (verbose && apple) printf("Assuming Apple Silicon AGFX gpu: Hardware supports full 16/32 bit floating point textures, frame buffers, filtering and blending, as well as some 32 bit float shading.\n");
+            if (verbose && qualcomm) printf("Assuming Qualcomm Adreno gpu: Hardware supports full 16/32 bit floating point textures, frame buffers, filtering and blending, as well as some 32 bit float shading.\n");
 
             windowRecord->gfxcaps |= kPsychGfxCapFP32Shading;
             windowRecord->gfxcaps |= kPsychGfxCapFPFBO16;
@@ -7895,8 +7917,8 @@ void PsychDetectAndAssignGfxCapabilities(PsychWindowRecordType *windowRecord)
             windowRecord->gfxcaps |= kPsychGfxCapFPFilter16;
             windowRecord->gfxcaps |= kPsychGfxCapFPBlend16;
 
-            if (intel || llvmpipe || apple) {
-                // 32 bpc float filtering and blending only on Intel, Apple, and software, not on v3d / VideoCore-6:
+            if (intel || llvmpipe || apple || qualcomm) {
+                // 32 bpc float filtering and blending only on Intel, Apple, Qualcomm and software, not on v3d / VideoCore-6:
                 windowRecord->gfxcaps |= kPsychGfxCapFPFilter32;
                 windowRecord->gfxcaps |= kPsychGfxCapFPBlend32;
             }
@@ -8045,11 +8067,15 @@ void PsychDetectAndAssignGfxCapabilities(PsychWindowRecordType *windowRecord)
         // OpenML unsupported:
         if (verbose) printf("No support for OpenML OML_sync_control extension.\n");
 
-        // OpenML timestamping in PsychOSGetSwapCompletionTimestamp() and PsychOSGetVBLTimeAndCount() disabled:
-        windowRecord->specialflags |= kPsychOpenMLDefective;
+        // Only update timing support status on non-Wayland, as on native Wayland, these flags have been
+        // already properly set during PsychOSOpenOnscreenWindow() -> PsychOSInitializeOpenML() for Wayland:
+        #if !defined(PTB_USE_WAYLAND)
+            // OpenML timestamping in PsychOSGetSwapCompletionTimestamp() and PsychOSGetVBLTimeAndCount() disabled:
+            windowRecord->specialflags |= kPsychOpenMLDefective;
 
-        // OpenML swap scheduling in PsychFlipWindowBuffers() disabled:
-        windowRecord->gfxcaps &= ~kPsychGfxCapSupportsOpenML;
+            // OpenML swap scheduling in PsychFlipWindowBuffers() disabled:
+            windowRecord->gfxcaps &= ~kPsychGfxCapSupportsOpenML;
+        #endif
     }
     #else
         // Make sure we don't compile without OML_sync_control support on Linux, as that would be a shame:
@@ -8086,12 +8112,13 @@ void PsychDetectAndAssignGfxCapabilities(PsychWindowRecordType *windowRecord)
     PsychUnlockDisplay();
     #endif
 
-    // If we are on Linux + Waffle backend, we call PsychOSInitializeOpenML()
+    // If we are on Linux + pure Waffle backend, we call PsychOSInitializeOpenML()
     // anyway. It may use any "OpenML equivalent" of a given backend to do
     // the job of OpenML. On most backends it will no-op, on Wayland it will
     // try to use its new presentation extension for swap scheduling and
-    // completion timestamping:
-    #if (PSYCH_SYSTEM == PSYCH_LINUX) && defined(PTB_USE_WAFFLE)
+    // completion timestamping. On native Wayland, we already did this as part of
+    // PsychOSOpenOnscreenWindow():
+    #if (PSYCH_SYSTEM == PSYCH_LINUX) && defined(PTB_USE_WAFFLE) && !defined(PTB_USE_WAYLAND)
         PsychOSInitializeOpenML(windowRecord);
     #endif
 

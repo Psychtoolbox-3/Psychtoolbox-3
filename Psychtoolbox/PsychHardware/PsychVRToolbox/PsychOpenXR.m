@@ -1,7 +1,7 @@
 function varargout = PsychOpenXR(cmd, varargin)
 % PsychOpenXR - A high level driver for OpenXR supported XR hardware.
 %
-% Copyright (c) 2022-2025 Mario Kleiner. Licensed to you under the MIT license.
+% Copyright (c) 2022-2026 Mario Kleiner. Licensed to you under the MIT license.
 % Our underlying PsychOpenXRCore mex driver builds against the Khronos OpenXR SDK public
 % headers, and links against the OpenXR open-source dynamic loader, to implement the
 % interface to a system-installed OpenXR runtime. These components are dual-licensed by
@@ -1418,8 +1418,8 @@ if strcmpi(cmd, 'PrepareRender')
       % Process each entry:
       for i = 1:length(gaze)
         result.gazeStatus(i) = gaze(i).Status;
-        % TODO FIXME: Replacing 0 by NaN should be done in PsychOpenXRCore. Fix
-        % after initial release in PTB 3.0.19.5!
+        % TODO FIXME: Replacing 0 by NaN can be done in PsychOpenXRCore, starting
+        % with PTB 3.0.22.4 or later. The 0 works for both older and new drivers.
         if gaze(i).Time > 0
           result.gazeTime(i) = gaze(i).Time;
         else
@@ -1448,9 +1448,6 @@ if strcmpi(cmd, 'PrepareRender')
             % Only columns 3 and 4 for z-axis and position are valid, just enough:
             gazeM(1:3, 4) = gaze(i).GazePose(1:3);
             gazeM(1:3, 3) = gaze(i).GazePose(4:6);
-
-            % Mysterious negation hack needed with SRAnipal:
-            gazeM(1:3, 3) = -gazeM(1:3, 3);
           end
 
           % Store estimated eye opening and pupil diameter:
@@ -1467,6 +1464,10 @@ if strcmpi(cmd, 'PrepareRender')
         if myhmd.needEyeTrackingYSwitch
           gazeM(2, 1:3) = -gazeM(2, 1:3);
         end
+
+        % Negate z-Axis, as looking direction (gaze direction vector) is the
+        % negative z-Axis, not the positive axis:
+        gazeM(1:3, 3) = -gazeM(1:3, 3);
 
         % Disabled, as impossible to make compatible with other implementations:
         % result.gazeLocalMatNonPortable{i} = gazeM;
@@ -1951,7 +1952,7 @@ end
 if strcmpi(cmd, 'Open')
   if isempty(firsttime)
     firsttime = 1;
-    fprintf('Copyright (c) 2022-2025 Mario Kleiner. Licensed to you under the MIT license.\n');
+    fprintf('Copyright (c) 2022-2026 Mario Kleiner. Licensed to you under the MIT license.\n');
     fprintf('Our underlying PsychOpenXRCore mex driver builds against the Khronos OpenXR SDK public\n');
     fprintf('headers, and links against the OpenXR open-source dynamic loader, to implement the\n');
     fprintf('interface to a system-installed OpenXR runtime. These components are dual-licensed by\n');
@@ -2043,9 +2044,9 @@ if strcmpi(cmd, 'Open')
     newhmd.needWinThreadingWa1 = 0;
   end
 
-  % Monado OpenXR runtime does not need frequent tracking to keep
+  % Monado (based) OpenXR runtime does not need frequent tracking to keep
   % projection layers stable and free of jitter/jerk/timeout warnings.
-  if ~isempty(strfind(runtimeName, 'Monado'))
+  if ~isempty(strfind(runtimeName, 'Monado')) || ~isempty(strfind(runtimeName, 'WiVRn'))
     % Monado or similar advanced: No need for this - Shaves off some
     % millisecond from a multi-threaded / not client-tracked loop and gives
     % extra visual stability:
@@ -2600,6 +2601,9 @@ if strcmpi(cmd, 'OpenWindowSetup')
   % not possible because we use resources of the flipperthread for OpenGL<->OpenXR
   % interop, so the thread can't use them concurrently.
   ovrSpecialFlags = mor(ovrSpecialFlags, kPsychDontUseFlipperThread);
+
+  % Mark this window as using an external display method:
+  ovrSpecialFlags = mor(ovrSpecialFlags, kPsychExternalDisplayMethod);
 
   % Did usercode not request a specific MSAA level?
   if isempty(ovrMultiSample)

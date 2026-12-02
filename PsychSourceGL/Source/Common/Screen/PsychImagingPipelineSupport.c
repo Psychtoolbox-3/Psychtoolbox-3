@@ -425,6 +425,7 @@ void PsychInitImagingPipelineDefaultsForWindowRecord(PsychWindowRecordType *wind
     windowRecord->preConversionFBO[2]=-1;
     windowRecord->finalizedFBO[0]=-1;
     windowRecord->finalizedFBO[1]=-1;
+    windowRecord->finalizedFBO[2]=-1;
     windowRecord->fboCount = 0;
 
     // NULL-out fboTable:
@@ -715,6 +716,18 @@ void PsychInitializeImagingPipeline(PsychWindowRecordType *windowRecord, int ima
 
         windowRecord->finalizedFBO[0] = fbocount;
         fbocount++;
+
+        // EGL window, e.g., for EGL/Wayland?
+        if (windowRecord->specialflags & kPsychIsEGLWindow) {
+            // Setup a 2nd bounce buffer to work around non-working reads from GL_FRONT buffers under at least Wayland EGL:
+            if (!PsychCreateFBO(&(windowRecord->fboTable[fbocount]), finalizedFBOFormat, FALSE, winwidth, winheight, 0, 0)) {
+                // Failed!
+                PsychErrorExitMsg(PsychError_system, "Imaging Pipeline setup: Could not setup stage 0 of imaging pipeline for my own VRR scheduler. 2nd bounce buffer!");
+            }
+
+            windowRecord->finalizedFBO[2] = fbocount;
+            fbocount++;
+        }
     }
 
     if ((windowRecord->stereomode == kPsychDualWindowStereo) || (imagingmode & kPsychNeedDualWindowOutput)) {
@@ -1811,6 +1824,7 @@ psych_bool PsychSetPipelineExportTextureInteropMemory(PsychWindowRecordType *win
     char fbodiag[100];
     PsychFBO *fbo;
     GLenum fborc = GL_FRAMEBUFFER_COMPLETE_EXT;
+    const GLint dedicated = 1;
 
     // If any interop handle that we still have ownership of was previously assigned to this window, then release it:
     #if PSYCH_SYSTEM == PSYCH_WINDOWS
@@ -1896,6 +1910,10 @@ psych_bool PsychSetPipelineExportTextureInteropMemory(PsychWindowRecordType *win
 
     // Create memory object for interop memory import:
     glCreateMemoryObjectsEXT(1, &fbo->memoryObject);
+    PsychTestForGLErrors();
+
+    // Setup memory object as dedicated allocation (this may override the tilingMode, e.g., on AMD or Qualcomm):
+    glMemoryObjectParameterivEXT(fbo->memoryObject, GL_DEDICATED_MEMORY_OBJECT_EXT, &dedicated);
     PsychTestForGLErrors();
 
     // Semaphore handle provided?

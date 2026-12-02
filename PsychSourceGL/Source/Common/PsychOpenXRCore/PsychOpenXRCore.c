@@ -17,7 +17,7 @@
  * The runtime must support OpenGL as rendering backend for XR content.
  *
  * The driver was initially derived from PsychOculusVRCore1.
- * Copyright (c) 2022-2025 Mario Kleiner. Licensed to you under the MIT license:
+ * Copyright (c) 2022-2026 Mario Kleiner. Licensed to you under the MIT license:
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
  * copy of this software and associated documentation files (the
@@ -319,7 +319,7 @@ void InitializeSynopsis(void)
 
     synopsis[i++] = "PsychOpenXRCore - A Psychtoolbox driver for OpenXR compatible VR/AR/MR/XR hardware.";
     synopsis[i++] = "This driver allows to use XR devices supported by a suitable OpenXR runtime of version 1.x.\n";
-    synopsis[i++] = "Copyright (c) 2022-2025 Mario Kleiner.";
+    synopsis[i++] = "Copyright (c) 2022-2026 Mario Kleiner.";
     synopsis[i++] = "The PsychOpenXRCore driver is licensed to you under the terms of the MIT license.";
     synopsis[i++] = "";
     synopsis[i++] = "For some experimental Monado specific timestamping implementation, the driver currently";
@@ -519,15 +519,74 @@ static psych_bool PsychOpenXRStartPresenterThread(PsychOpenXRDevice *openxr)
     return(TRUE);
 }
 
+// Only in OpenXR 1.1+ SDK, so define if missing:
+#ifndef XR_ERROR_EXTENSION_DEPENDENCY_NOT_ENABLED
+#define XR_ERROR_EXTENSION_DEPENDENCY_NOT_ENABLED -1000710001
+#endif
+
 static psych_bool resultOK(XrResult result)
 {
     if (XR_SUCCEEDED(result))
         return(TRUE);
 
-    if (xrInstance != XR_NULL_HANDLE)
+    if (xrInstance != XR_NULL_HANDLE) {
         xrResultToString(xrInstance, result, errorString);
-    else
-        sprintf(errorString, "Unknown error.");
+    } else {
+        // Failed, but need to map manually in this case:
+        switch (result) {
+            case XR_ERROR_SIZE_INSUFFICIENT:
+                sprintf(errorString, "XR_ERROR_SIZE_INSUFFICIENT");
+                break;
+
+            case XR_ERROR_API_LAYER_NOT_PRESENT:
+                sprintf(errorString, "XR_ERROR_API_LAYER_NOT_PRESENT");
+                break;
+
+            case XR_ERROR_API_VERSION_UNSUPPORTED:
+                sprintf(errorString, "XR_ERROR_API_VERSION_UNSUPPORTED");
+                break;
+
+            case XR_ERROR_EXTENSION_DEPENDENCY_NOT_ENABLED:
+                sprintf(errorString, "XR_ERROR_EXTENSION_DEPENDENCY_NOT_ENABLED");
+                break;
+
+            case XR_ERROR_EXTENSION_NOT_PRESENT:
+                sprintf(errorString, "XR_ERROR_EXTENSION_NOT_PRESENT");
+                break;
+
+            case XR_ERROR_INITIALIZATION_FAILED:
+                sprintf(errorString, "XR_ERROR_INITIALIZATION_FAILED");
+                break;
+
+            case XR_ERROR_LIMIT_REACHED:
+                sprintf(errorString, "XR_ERROR_LIMIT_REACHED");
+                break;
+
+            case XR_ERROR_NAME_INVALID:
+                sprintf(errorString, "XR_ERROR_NAME_INVALID");
+                break;
+
+            case XR_ERROR_OUT_OF_MEMORY:
+                sprintf(errorString, "XR_ERROR_OUT_OF_MEMORY");
+                break;
+
+            case XR_ERROR_RUNTIME_FAILURE:
+                sprintf(errorString, "XR_ERROR_RUNTIME_FAILURE");
+                break;
+
+            case XR_ERROR_RUNTIME_UNAVAILABLE:
+                sprintf(errorString, "XR_ERROR_RUNTIME_UNAVAILABLE");
+                break;
+
+            case XR_ERROR_VALIDATION_FAILURE:
+                sprintf(errorString, "XR_ERROR_VALIDATION_FAILURE");
+                break;
+
+            default:
+                sprintf(errorString, "Unknown error: UNKNOWN_XR_RESULT_code_%d", (int) result);
+                break;
+        }
+    }
 
     return(FALSE);
 }
@@ -2208,7 +2267,7 @@ void PsychOpenXRCheckInit(psych_bool dontfail)
         goto instance_init_out;
     }
 
-    // On Linux at least with Valve's SteamVR OpenXR runtime we must do without XR_KHR_convert_timespec_time, so make this optional and have fallbacks:
+    // On Linux at least with older versions of Valve's SteamVR OpenXR runtime we must do without XR_KHR_convert_timespec_time, so make this optional and have fallbacks:
     #if defined(XR_USE_PLATFORM_XLIB)
     has_XR_KHR_convert_timespec_time = addInstanceExtension(instanceExtensions, instanceExtensionsCount, XR_KHR_CONVERT_TIMESPEC_TIME_EXTENSION_NAME);
     #endif
@@ -2256,7 +2315,7 @@ void PsychOpenXRCheckInit(psych_bool dontfail)
         .applicationVersion = 3,
         .engineName = "PsychOpenXRCore",
         .engineVersion = (PSYCHTOOLBOX_MAJOR_VERSION << 24 | PSYCHTOOLBOX_MINOR_VERSION << 16 | PSYCHTOOLBOX_POINT_VERSION),
-        .apiVersion = XR_CURRENT_API_VERSION
+        .apiVersion = XR_MAKE_VERSION(1, 0, 0)
     };
 
     XrInstanceCreateInfo instanceCreateInfo = {
@@ -2490,7 +2549,9 @@ void PsychOpenXRClose(int handle)
         // least January 2021 and unfixed by Valve as of December 2022 - Strong work!
         // See: https://github.com/ValveSoftware/SteamVR-for-Linux/issues/422 for the bug report, and
         // https://github.com/cmbruns/pyopenxr/pull/60 for a similar workaround in pyopenxr:
-        if ((PSYCH_SYSTEM != PSYCH_LINUX) || !hasHadSession || strcmp(instanceProperties.runtimeName, "SteamVR/OpenXR")) {
+        // Update: The bug is finally confirmed to be fixed in SteamVR version 2.11.2, as of June 2025, yay!
+        if ((PSYCH_SYSTEM != PSYCH_LINUX) || !hasHadSession || strcmp(instanceProperties.runtimeName, "SteamVR/OpenXR") ||
+            (instanceProperties.runtimeVersion >= XR_MAKE_VERSION(2, 11, 2))) {
             // Sane runtime: Perform full shutdown:
             if (debugMessenger)
                 pxrDestroyDebugUtilsMessengerEXT(debugMessenger);
@@ -2511,8 +2572,9 @@ void PsychOpenXRClose(int handle)
             if (!calledFromPsychOpenXRCoreShutDown) {
                 // First call, ie. first regular work session close-down/driver shutdown/"clear" attempt:
                 if (verbosity >= 2) {
-                    printf("PsychOpenXRCore-WARNING: Skipping driver shutdown, to work around xrDestroyInstance() \"hang-bug\" in proprietary SteamVR OpenXR runtime.\n");
+                    printf("PsychOpenXRCore-WARNING: Skipping driver shutdown, to work around xrDestroyInstance() \"hang-bug\" in your proprietary SteamVR OpenXR runtime.\n");
                     printf("PsychOpenXRCore-WARNING: See https://github.com/ValveSoftware/SteamVR-for-Linux/issues/422 for associated unresolved SteamVR issue, as of v1.24.7.\n");
+                    printf("PsychOpenXRCore-WARNING: Please UPGRADE to at least SteamVR version 2.11.2 for a proper fix for this problem.\n");
                     printf("PsychOpenXRCore-WARNING: " PSYCHTOOLBOX_SCRIPTING_LANGUAGE_NAME " might malfunction when you quit it, although usually it is fine.\n");
                 }
 
@@ -2685,6 +2747,17 @@ PsychError PSYCHOPENXROpen(void)
     // Record if basic eye gaze tracking is available:
     openxr->hasEyeTracking = eyeGazeAvailable[deviceIndex].supportsEyeGazeInteraction ? 1 : 0;
 
+    // Apparently latest combos of SteamVR OpenXR + HTC Vive drivers misreport gaze tracking as always
+    // unsupported / disabled, even when fully supported / enabled. If we deal with such a specimen,
+    // force gaze tracking on (Bug introduced sometimes around SteamVR 2.11 in summer 2025, not resolved
+    // as of October 2026):
+    if (has_XR_EXT_eye_gaze_interaction && strstr(availableSystems[deviceIndex].systemName, "SRanipal")) {
+        openxr->hasEyeTracking = TRUE;
+
+        if (verbosity >= 3)
+            printf("PsychOpenXRCore-INFO: HTC VR HMD with broken gaze tracking status reporting detected. Force-Enabling gaze tracking.\n");
+    }
+
     // Record if basic hand tracking is available:
     openxr->hasHandTracking = handTrackingAvailable[deviceIndex].supportsHandTracking ? 1 : 0;
 
@@ -2693,9 +2766,9 @@ PsychError PSYCHOPENXROpen(void)
 
     // Stats for nerds:
     if (verbosity >= 3) {
-        printf("PsychOpenXRCore-INFO: Opened OpenXR device with deviceIndex %i as handle %i.\n", deviceIndex, handle + 1);
-        printf("PsychOpenXRCore-INFO: Product: \"%s\" - [VendorId: 0x%x eyeTracking: %i handJointsTracking: %i]\n", availableSystems[deviceIndex].systemName, availableSystems[deviceIndex].vendorId, openxr->hasEyeTracking, openxr->hasHandTracking);
-        printf("PsychOpenXRCore-INFO: -----------------------------------------------------------------------------------------------\n");
+        //printf("PsychOpenXRCore-INFO: Opened OpenXR device with deviceIndex %i as handle %i.\n", deviceIndex, handle + 1);
+        printf("PsychOpenXRCore-INFO: Opened Product: \"%s\" - [VendorId: 0x%x eyeTracking: %i handJointsTracking: %i]\n", availableSystems[deviceIndex].systemName, availableSystems[deviceIndex].vendorId, openxr->hasEyeTracking, openxr->hasHandTracking);
+        printf("PsychOpenXRCore-INFO: ------------------------------------------------------------------------------------------------------\n");
     }
 
     // Assign multi-threading mode as "off" by default:
@@ -3561,12 +3634,13 @@ PsychError PSYCHOPENXRGetTrackingState(void)
         "a time for which the users gaze location was interpolated or extrapolated, given 'predictionTime'. "
         "The behaviour wrt. sample acquisition time, returned vs. requested time, and gaze inter- / extrapolation "
         "is system dependent and may vary from device to device, runtime to runtime and across operating systems. "
-        "If the gaze sample time can not be determined by the given system, a value of zero is returned.\n"
+        "If the gaze sample time can not be determined by the given system, a value of NaN is returned.\n"
         "'Status' = Tracking status flags:\n"
         " 0 = No gaze tracking info available.\n"
         "+1 = Some gaze info available, but not based on measurements. Consider this not trustworthy at all!\n"
         "+2 = Tracked gaze position available. This is possibly subject to interpolation or extrapolation.\n"
-        "'GazePose' = Position and orientation of the eye, expressing a gaze vector in its usual [x,y,z,rx,ry,rz,rw] form.\n"
+        "'GazePose' = Position and orientation of the eye, expressing a gaze vector in its usual [x,y,z,rx,ry,rz,rw] form, "
+        "relative to the head / HMD reference frame.\n"
         " \n"
         "Articulated hand tracking on supported hardware:\n"
         " \n"
@@ -3890,7 +3964,7 @@ PsychError PSYCHOPENXRGetTrackingState(void)
             if (verbosity > 1)
                 printf("PsychOpenXRCore-WARNING: In eye tracking - xrGetActionStatePose() failed: %s\n", errorString);
         }
-        else if (gazeStatePose.isActive && !resultOK(xrLocateSpace(openxr->gazePoseSpace, openxr->worldSpace, xrPredictionTime, &gazeLocation))) {
+        else if (gazeStatePose.isActive && !resultOK(xrLocateSpace(openxr->gazePoseSpace, openxr->viewSpace, xrPredictionTime, &gazeLocation))) {
             if (verbosity > 1)
                 printf("PsychOpenXRCore-WARNING: In eye tracking - xrLocateSpace() failed: %s\n", errorString);
         }
@@ -3903,7 +3977,7 @@ PsychError PSYCHOPENXRGetTrackingState(void)
         PsychAllocOutStructArray(3, kPsychArgOptional, 1, FieldCount3, FieldNames3, &status);
 
         // Timestamp for when this tracking info is valid:
-        PsychSetStructArrayDoubleElement("Time", 0, eyeGazeSampleTime.time ? XrTimeToPsychTime(eyeGazeSampleTime.time) : 0, status);
+        PsychSetStructArrayDoubleElement("Time", 0, eyeGazeSampleTime.time ? XrTimeToPsychTime(eyeGazeSampleTime.time) : NAN, status);
 
         // Eye tracking state:
         StatusFlags = 0;
@@ -4740,7 +4814,7 @@ PsychError PSYCHOPENXRTimingSupport(void)
     "Return available level of precise timing and timestamping support for OpenXR device 'openxrPtr'. "
     "If 'openxrPtr' is omitted, a more basic, general assessment of the OpenXR runtimes capabilities "
     "is returned.\n"
-    "Standard unextended OpenXR-1 runtimes, as of March 2025, do not support reliable visual onset "
+    "Standard unextended OpenXR-1 runtimes, as of October 2026, do not support reliable visual onset "
     "timestamping, and most tested runtimes don't support reliable onset timing either. These runtimes "
     "will return zero, hinting at the need for multi-threading tricks for bearable precision.\n"
     "The open-source Monado runtime does support precise onset timing, and may support some better "
@@ -5188,7 +5262,7 @@ static XrResult releaseTextureHandles(PsychOpenXRDevice *openxr)
             if ((myglCopyImageSubData == NULL) || (glGetError() == GL_INVALID_OPERATION)) {
                 // Fallback: Can only do non-MSAA textures, and has higher overhead. It gets also triggered
                 // if Screen's texture formats and OpenXR swapchains texture formats are incompatible. One
-                // culprit is SteamVR on Linux, at least with OculusVR backend, which often uses highly
+                // culprit is SteamVR on Windows, at least with OculusVR backend, which often uses highly
                 // incompatible formats.
                 myglBindFramebuffer(GL_READ_FRAMEBUFFER, openxr->srcFboIds[eyeIndex]);
                 glBindTexture(GL_TEXTURE_2D, openxr->currentTextures[eyeIndex]);
@@ -5495,7 +5569,7 @@ static double PresentExecute(PsychOpenXRDevice *openxr, psych_bool inInit)
 
         // To my current knowledge, only Monado handles frameEndInfo.displayTime properly, so all other
         // runtimes need a manual wait here:
-        if ((openxr->targetPresentTime < DBL_MAX) && !strstr(instanceProperties.runtimeName, "Monado"))
+        if ((openxr->targetPresentTime < DBL_MAX) && !strstr(instanceProperties.runtimeName, "Monado") && !strstr(instanceProperties.runtimeName, "WiVRn"))
             PsychWaitUntilSeconds(openxr->targetPresentTime - openxr->frameDuration);
 
         // If targetDisplayTime is earlier than earliest next possible display time predictedDisplayTime, then set it
@@ -5562,7 +5636,8 @@ static double PresentExecute(PsychOpenXRDevice *openxr, psych_bool inInit)
         // On Monado we must do a wait iff Monado specific metrics timestamping is not used, because standard Monado will
         // properly schedule frame onset as per displayTime, but won't block until frame onset, so we need an active wait
         // to guesstimate the right time to xrWaitFrame to get some semblance of a timestamp:
-        if ((openxr->targetPresentTime < DBL_MAX) && (tPredictedOnset == -2) && strstr(instanceProperties.runtimeName, "Monado")) {
+        if ((openxr->targetPresentTime < DBL_MAX) && (tPredictedOnset == -2) &&
+            (strstr(instanceProperties.runtimeName, "Monado") || strstr(instanceProperties.runtimeName, "WiVRn"))) {
             // On Linux we may be able to use metrics timestamping on Monado, so can skip the wait, on other OS'es we can't:
             #if PSYCH_SYSTEM == PSYCH_LINUX
             if (!openxr->pbfile)

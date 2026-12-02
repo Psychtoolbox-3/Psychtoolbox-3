@@ -190,6 +190,7 @@ typedef struct PsychVulkanWindow {
     unsigned int                        frameIndex;
     VkFence                             flipDoneFence;
     double                              tPresentComplete;
+    double                              frameDurationSecs;
     VkSwapchainKHR                      swapChain;
     VkImage*                            swapChainImages;
     uint32_t                            currentSwapChainBuffer;
@@ -2858,6 +2859,8 @@ psych_bool PsychPresent(PsychVulkanWindow* window, double tWhen, unsigned int ti
     // Mark presentation timestamp as so far "invalid"/"unknown":
     window->tPresentComplete = -1;
 
+macos_requeue_present: // A tribute to Apples trainwreck, see workaround below...
+
     // Some time granted to GUI event dispatch:
     PsychProcessWindowEvents(window);
 
@@ -2973,14 +2976,14 @@ psych_bool PsychPresent(PsychVulkanWindow* window, double tWhen, unsigned int ti
     }
 
     // Present it asap:
-    tQueue = PsychGetAdjustedPrecisionTimerSeconds(NULL);
     result = vkQueuePresentKHR(vulkan->graphicsQueue, &present);
+    tQueue = PsychGetAdjustedPrecisionTimerSeconds(NULL);
     if (result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR) {
         // Success! All perfectly good?
         if ((verbosity > 5) || (verbosity > 1 && result == VK_SUBOPTIMAL_KHR))
             printf("PsychVulkanCore-DEBUG: PsychPresent(%i): Frame %i - ScImage index %i queued for present at tWhen %f secs. %f msecs since last one.\n",
                    window->index, window->frameIndex, window->currentSwapChainBuffer, tWhen,
-                   (window->frameIndex > 0) ? (1000 * (PsychGetAdjustedPrecisionTimerSeconds(NULL) - tPreviousPresent)) : NAN);
+                   (window->frameIndex > 0) ? (1000 * (tQueue - tPreviousPresent)) : NAN);
 
         // Suboptimal present? This may tear or have reduced performance / increased latency, and also
         // potentially screwed up timing:
@@ -3028,8 +3031,51 @@ psych_bool PsychPresent(PsychVulkanWindow* window, double tWhen, unsigned int ti
 
     // Should we timestamp (imminent) stimulus onset?
     if (timestampMode > 0) {
+        #if PSYCH_SYSTEM == PSYCH_OSX
+        // Repeat the just finished present with same content - a redundant content present - if
+        // we are running on a macOS with broken Windowserver, and the workaround is requested via
+        // flags 16 == 0x10.
+        //
+        // Right now this is needed for at least all macOS versions from macOS 10.15 to macOS 27.0,
+        // possibly later versions as well, depending on if and when Apple fixes the macOS bug.
+        // The bug has been reported to Apple as FB 24682787.
+        //
+        // Bug: If more than 1 second of time elapses between successive present requests, macOS
+        // presumably enables some kind of "graphics idle -> suspend display" optimizations, and
+        // then, after a processing a new present request, does not call the Metal drawable presented
+        // handler, causing hangs and timeouts and broken timestamping in applications that wait for
+        // and depend on that handlers proper and timely execution. The stuck handler is only called
+        // long after present completion if the application calls [CAMetalDrawable release] or similar
+        // Metal internal cleanup paths, with invalid timestamp and no correlation to actual present!
+        //
+        // Detect the potential for such a 1 sec idle bug during current pending present, and if this
+        // is likely to happen, immediately repeat a present of the same frame content at the next
+        // refresh cycle. This should "unjam" the stuck present handler and bring things back in order
+        // after completion of the "redundant" present. Downside: At least (=usually) one video refresh
+        // cycle delay, and a onset timestamp that might be 1 cycle later than actual stimulus onset.
+        // Upside: We avoid an over 750 msecs stall/hang, broken/not trustworthy at all timestamp, error
+        // message clutter, and possible followup cascading error if the 1 sec timeout is hit again due
+        // to the stall. We trigger already at 990 msecs for some jiggle room, not at 1000 msecs.
+        if ((window->createFlags & 0x10) && (tPreviousPresent > 0) && (tQueue - tPreviousPresent > 0.990)) {
+            if (verbosity > 6)
+                printf("PsychVulkanCore-DEBUG: PsychPresent(%i): Frame %i is extra re-present of frame %i to work around macOS idle %f msec > 1 sec bug.\n",
+                       window->index, window->frameIndex, window->frameIndex - 1, 1000 * (tQueue - tPreviousPresent));
+
+            // Keep track so we don't call ourselves again in a cascade:
+            tPreviousPresent = tQueue;
+
+            // Bump tWhen by one refresh cycle duration to avoid compositor dropping the original
+            // frame and just turning or to-be-requeued replacement frame into the new victim:
+            tWhen = ((tWhen > 0) && (tWhen > tQueue)) ? tWhen : tQueue;
+            tWhen += window->frameDurationSecs;
+
+            // Requeue present:
+            goto macos_requeue_present;
+        }
+        #endif
+
         // Wait for present completion supported?
-        #ifdef VK_KHR_present_id
+        #if defined(VK_KHR_present_id) && defined(VK_KHR_present_wait)
         if (vulkan->hasWait) {
             // Blocking wait with timeout of at least 1 second past tWhen for present completion of the just-queued present:
             double tDelta = tWhen - PsychGetAdjustedPrecisionTimerSeconds(&tPre);
@@ -3046,7 +3092,8 @@ psych_bool PsychPresent(PsychVulkanWindow* window, double tWhen, unsigned int ti
             else if (verbosity > 8) {
                 double tNow;
                 PsychGetAdjustedPrecisionTimerSeconds(&tNow);
-                printf("PsychVulkanCore-DEBUG: PsychPresent(%i): Frame %i with presentID %lli signalled by vkWaitForPresentKHR as complete at %f seconds [blocked %f msecs].\n", window->index, window->frameIndex - 1, targetPresentId, tNow, 1000 * (tPost - tPre));
+                printf("PsychVulkanCore-DEBUG: PsychPresent(%i): Frame %i with presentID %lli signalled by vkWaitForPresentKHR as complete at %f seconds [blocked %f msecs].\n",
+                       window->index, window->frameIndex - 1, targetPresentId, tNow, 1000 * (tPost - tPre));
             }
         }
         #endif
@@ -3188,11 +3235,6 @@ psych_bool PsychPresent(PsychVulkanWindow* window, double tWhen, unsigned int ti
                     return(FALSE);
                 }
 
-                // On macOS MoltenVK, the driver maps an invalid Metal drawable present time of zero to targetPresentTimeG.desiredPresentTime,
-                // so lets detect these Metal presentation and/or timestamping failures and report them to our caller as zero "invalid" timestamps:
-                if ((PSYCH_SYSTEM == PSYCH_OSX) && (targetPresentTimeG.desiredPresentTime == pastTiming[i].actualPresentTime))
-                    pastTiming[i].actualPresentTime = 0;
-
                 // Got the final - and thereby most recent - timestamp.
                 // Assign as present completion timestamp:
                 window->tPresentComplete = PsychOSMonotonicToRefTime((double) pastTiming[i].actualPresentTime / 1e9);
@@ -3273,9 +3315,18 @@ psych_bool PsychCreateInteropTexture(PsychVulkanWindow* window)
     // Figure out memory and backing store requirements for image to be exportable to OpenGL:
     vkGetImageMemoryRequirements(vulkan->device, window->interopImage, &memoryRequirements);
 
+    // Mark as dedicated one-memory-object-per-image allocation:
+    VkMemoryDedicatedAllocateInfo dedicatedAllocInfo = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
+        .pNext = NULL,
+        .buffer = VK_NULL_HANDLE,
+        .image = window->interopImage,
+    };
+
+    // For export to OpenGL et al.:
     VkExportMemoryAllocateInfo exportAllocInfo = {
         .sType = VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO,
-        .pNext = NULL,
+        .pNext = &dedicatedAllocInfo,
         #if PSYCH_SYSTEM == PSYCH_WINDOWS
         .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT,
         #else
@@ -3780,7 +3831,7 @@ psych_bool PsychOpenVulkanWindow(PsychVulkanWindow* window, int gpuIndex, psych_
 
     // Select number of image buffers:
     uint32_t numBuffers = window->surfaceCapabilities.minImageCount;
-    uint32_t optBuffers = (vulkan->hasWait && (PSYCH_SYSTEM == PSYCH_LINUX)) ? 3 : 2;
+    uint32_t optBuffers = (vulkan->hasWait && (PSYCH_SYSTEM != PSYCH_WINDOWS)) ? 3 : 2;
 
     if (numBuffers != optBuffers && window->surfaceCapabilities.minImageCount <= optBuffers)
         numBuffers = optBuffers;
@@ -4162,14 +4213,16 @@ psych_bool PsychOpenVulkanWindow(PsychVulkanWindow* window, int gpuIndex, psych_
         case 0x8086: // Intel gpu: Verified to work with tiled rendering on Iris as of Mesa 21.0.0-devel + OpenGL interop patchset.
         case 0x10de: // NVidia gpu: At least proprietary drivers allow tiled rendering:
         case 0x14e4: // Broadcom gpu: Verified to work with tiled rendering on VideoCore-6 / RaspberryPi 4/400.
+        case 0x5143: // Qualcomm gpu, e.g., Adreno, should support tiling according to Turnip source code.
+        case 0x1002: // AMD gpu: Mesa OpenGL + Vulkan radv drivers allow tiled rendering with dedicated texture allocations, AMDVLK OSS on Linux fails on some gpu's though.
         case VK_VENDOR_ID_MESA: // Mesa Honeykrisp or llvmpipe driver, assuming Honeykrisp, ergo: Apple Silicon SoC AGFX gpu.
-            if (((formatProps.optimalTilingFeatures & requiredMask) == requiredMask) && !(flags & 0x4)) {
+            if (((formatProps.optimalTilingFeatures & requiredMask) == requiredMask) && !(flags & 0x4) &&
+                !(vulkan->driverProps.driverID == VK_DRIVER_ID_AMD_OPEN_SOURCE_KHR)) {
                 window->interopTextureTiled = TRUE;
                 break;
             }
             // If tiling is not supported for some reason, fallthrough to linear mode:
 
-        case 0x1002: // AMD gpu: AMD OpenGL drivers currently only allow rendering into linear non-tiled interop texture.
         default:
             if ((formatProps.linearTilingFeatures & requiredMask) == requiredMask) {
                 window->interopTextureTiled = FALSE;
@@ -4240,12 +4293,16 @@ psych_bool PsychOpenVulkanWindow(PsychVulkanWindow* window, int gpuIndex, psych_
     }
 
     // Report nominal refresh rate of display if this is supported:
-    if ((verbosity > 3) && vulkan->hasTiming && fpGetRefreshCycleDurationGOOGLE) {
+    window->frameDurationSecs = (refreshHz > 0) ? 1.0 / refreshHz : 1.0 / 60.0;
+    if (vulkan->hasTiming && fpGetRefreshCycleDurationGOOGLE) {
         VkRefreshCycleDurationGOOGLE refreshDur;
         if (VK_SUCCESS == fpGetRefreshCycleDurationGOOGLE(vulkan->device, window->swapChain, &refreshDur)) {
-            printf("PsychVulkanCore-INFO: Vulkan reports nominal refresh rate %f Hz for display associated with window %i.\n", 1.0e9 / (double) refreshDur.refreshDuration, window->index);
-        } else {
-            printf("PsychVulkanCore-INFO: vkGetRefreshCycleDurationGOOGLE() for window %i failed.\n", window->index);
+            window->frameDurationSecs = (double) refreshDur.refreshDuration / 1e9;
+            if (verbosity > 3)
+                printf("PsychVulkanCore-INFO: Vulkan reports nominal refresh rate %f Hz for display associated with window %i.\n", 1 / window->frameDurationSecs,
+                       window->index);
+        } else if (verbosity > 3) {
+            printf("PsychVulkanCore-INFO: vkGetRefreshCycleDurationGOOGLE() for window %i failed. Assuming %f Hz refresh as fallback.\n", window->index, refreshHz);
         }
     }
 
@@ -4627,6 +4684,7 @@ PsychError PSYCHVULKANOpenWindow(void)
         "+2 = Do not switch to fullscreen-exclusive mode on MS-Windows, even for fullscreen windows. This is useful as workaround for some buggy Vulkan drivers.\n"
         "+4 = Do not use a tiled format for the OpenGL-Vulkan interop image, use linear instead.\n"
         "+8 = Try to keep mouse pointer hidden over the Vulkan window, typically used as workaround. Linux/X11 only, so far.\n"
+        "+16 = Try to work around macOS bugs: Requeue presents as needed to avoid compositor timeout/idle bugs. macOS only.\n"
         "'displayHandle' Handle defining the display server connection to use, if any, in an operating system dependent manner. "
         "This is currently unused on all systems except Linux with Wayland display backend, where it encodes the wl_display handle.\n"
         "\n\n"
@@ -4704,7 +4762,7 @@ PsychError PSYCHVULKANOpenWindow(void)
 
     // Get mandatory flags:
     PsychCopyInIntegerArg(12, kPsychArgRequired, &flags);
-    if ((flags & ~(1 | 2 | 4 | 8)) != 0)
+    if ((flags & ~(1 | 2 | 4 | 8 | 16)) != 0)
         PsychErrorExitMsg(PsychError_user, "Invalid 'flags' argument specified.");
 
     // Get mandatory displayHandle:
