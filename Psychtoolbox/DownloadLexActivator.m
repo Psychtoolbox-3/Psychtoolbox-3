@@ -22,6 +22,7 @@ function DownloadLexActivator(alsosdk, cleanupafter)
 %                   improvements and other minor fixes and improvements.
 % 27-Nov-2026   mk  Add automated setup for matlab-psychtoolbox-3 system
 %                   installed package.
+% 02-Dec-2026   mk  Upgrade to v3.48.4 SDK and runtimes.
 
     if nargin < 1 || isempty(alsosdk)
         alsosdk = 0;
@@ -130,7 +131,7 @@ function dogetit(lextype, target)
     url = 'https://dl.cryptlex.com/downloads';
 
     % Version of the SDK and runtime to fetch:
-    lexversion = 'v3.35.1';
+    lexversion = 'v3.48.4';
 
     % Assemble zip file name:
     lexzipname = ['LexActivator-' lextype '.zip']
